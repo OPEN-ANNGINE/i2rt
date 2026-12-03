@@ -53,6 +53,31 @@ class ControlMode:
         else:
             raise ValueError(f"Control mode '{control_mode}' not recognized.")
 
+    @classmethod
+    def register_value(cls, control_mode: str) -> int:
+        """The motor's CTRL_MODE register value (Damiao DM_CAN.py ``Control_Type``)."""
+        values = {cls.MIT: 1, cls.POS_VEL: 2, cls.VEL: 3}
+        if control_mode not in values:
+            raise ValueError(f"Control mode '{control_mode}' not recognized.")
+        return values[control_mode]
+
+
+# Damiao register IDs (DM_CAN.py ``DM_variable``) this driver reads or writes. A write lands in RAM
+# and is lost at power-off unless saved to flash (0xAA); nothing here saves.
+DM_REGISTERS = {
+    "ACC": 4,
+    "DEC": 5,
+    "MAX_SPD": 6,
+    "CTRL_MODE": 10,
+    "KP_ASR": 25,  # speed loop (POS_VEL's inner loop)
+    "KI_ASR": 26,
+    "KP_APR": 27,  # position loop
+    "KI_APR": 28,
+}
+# Registers carried as uint32; every other one is float32 (DM_CAN.py ``is_in_ranges``).
+_DM_UINT_REGISTERS = frozenset([*range(7, 11), *range(13, 17), 35, 36])
+_REG_READ, _REG_WRITE = 0x33, 0x55
+
 
 ######### for passive encoder #########
 @dataclass
@@ -242,6 +267,7 @@ class DMSingleMotorCanInterface(CanInterface):
         kp: float,
         kd: float,
         torque: float,
+        control_mode: Optional[str] = None,
     ) -> FeedbackFrameInfo:
         """Set the control of the motor and return its status.
 
@@ -253,14 +279,19 @@ class DMSingleMotorCanInterface(CanInterface):
             kp (float): The proportional gain value.
             kd (float): The derivative gain value.
             torque (float): The target torque value.
+            control_mode (str, optional): The frame to send, overriding the interface's mode. The
+                motor obeys only the frame of the mode its CTRL_MODE register is in
+                (``set_motor_control_mode``). POS_VEL sends ``pos`` and ``vel`` as the speed limit
+                (rad/s, positive); kp, kd and torque have no place in its frame.
 
         Returns:
             FeedbackFrameInfo: The current state of the motor, including motor id, error code, position, velocity, torque, temperature.
         """
-        frame_id = self._get_frame_id(motor_id)
+        mode = self.control_mode if control_mode is None else control_mode
+        frame_id = ControlMode.get_id_offset(mode) + motor_id
         # Prepare the CAN message
         data = bytearray(8)
-        if self.control_mode == ControlMode.MIT:
+        if mode == ControlMode.MIT:
             const = MotorType.get_motor_constants(motor_type)
 
             pos_tmp = float_to_uint(pos, const.POSITION_MIN, const.POSITION_MAX, 16)
@@ -279,7 +310,10 @@ class DMSingleMotorCanInterface(CanInterface):
             data[5] = (kd_tmp >> 4) & 0xFF
             data[6] = ((kd_tmp & 0xF) << 4) | (tor_tmp >> 8)
             data[7] = tor_tmp & 0xFF
-        elif self.control_mode == ControlMode.VEL:
+        elif mode == ControlMode.POS_VEL:
+            # DM_CAN.py control_Pos_Vel: float32 target (rad), float32 speed limit (rad/s)
+            data[0:8] = struct.pack("<ff", pos, vel)
+        elif mode == ControlMode.VEL:
             # system will only response to vel command
             can_data = struct.pack("<f", vel)
             data[0:4] = can_data[0:4]
@@ -290,6 +324,51 @@ class DMSingleMotorCanInterface(CanInterface):
         # Parse the received message to extract motor information
         motor_info = self.parse_recv_message(message, motor_type)
         return motor_info
+
+    def _register_request(self, motor_id: int, op: int, name: str, payload: bytes = bytes(4)) -> float:
+        """Send a register read (0x33) or write (0x55) to 0x7FF and return the value the motor
+        echoes back, which for a write is what it now holds."""
+        if name not in DM_REGISTERS:
+            raise ValueError(f"register {name!r} not in DM_REGISTERS")
+        rid = DM_REGISTERS[name]
+        data = [motor_id & 0xFF, (motor_id >> 8) & 0xFF, op, rid, *payload]
+        message = can.Message(arbitration_id=0x7FF, data=data, is_extended_id=False)
+        expected_id = self.receive_mode.get_receive_id(motor_id)
+        for _ in range(3):
+            self.bus.send(message)
+            deadline = time.time() + 0.05
+            while time.time() < deadline:
+                r = self.try_receive_message(motor_id, timeout=0.005)
+                # Feedback frames share the reply's ID: match the echoed op and register too.
+                if (
+                    r is not None
+                    and r.arbitration_id == expected_id
+                    and len(r.data) == 8
+                    and r.data[0] == motor_id & 0xFF
+                    and r.data[2] == op
+                    and r.data[3] == rid
+                ):
+                    fmt = "<I" if rid in _DM_UINT_REGISTERS else "<f"
+                    return struct.unpack(fmt, bytes(r.data[4:8]))[0]
+        raise RuntimeError(f"motor {motor_id} on {self.name}: no reply to register {name} ({hex(op)})")
+
+    def read_register(self, motor_id: int, name: str) -> float:
+        """The value of register ``name`` (``DM_REGISTERS``) on the motor."""
+        return self._register_request(motor_id, _REG_READ, name)
+
+    def write_register(self, motor_id: int, name: str, value: float) -> float:
+        """Write register ``name`` in the motor's RAM (lost at power-off) and return what it holds."""
+        rid = DM_REGISTERS.get(name)
+        payload = struct.pack("<I", int(value)) if rid in _DM_UINT_REGISTERS else struct.pack("<f", float(value))
+        return self._register_request(motor_id, _REG_WRITE, name, payload)
+
+    def set_motor_control_mode(self, motor_id: int, control_mode: str) -> None:
+        """Switch the motor's CTRL_MODE register (RAM only: it powers up in its saved mode). Raises
+        if the motor does not confirm, since its frames are ignored in any other mode."""
+        want = ControlMode.register_value(control_mode)
+        got = self.write_register(motor_id, "CTRL_MODE", want)
+        if int(got) != want:
+            raise RuntimeError(f"motor {motor_id} on {self.name}: CTRL_MODE is {got} after writing {want}")
 
     def parse_recv_message(
         self, message: can.Message, motor_type: str, ignore_error: bool = False
@@ -392,6 +471,9 @@ class DMChainCanInterface(MotorChain):
         report_interval: float = REPORT_INTERVAL,
         control_freq: float = CONTROL_FREQ,  # Control loop frequency (Hz), used for the CAN bandwidth check
         enable_auto_recovery: bool = False,  # if True, try to clean+re-enable errored motors in the control loop instead of failing fast
+        control_modes: Optional[List[str]] = None,  # per motor: the mode a command with kp > 0 runs in; None = all MIT
+        pos_vel_speed: Optional[List[float]] = None,  # per motor: POS_VEL speed limit, rad/s
+        motor_registers: Optional[List[Dict[str, float]]] = None,  # per motor: DM_REGISTERS written to RAM at bring-up
     ):
         assert not use_buffered_reader, (
             "buffered reader is not very stable, the latest encoder fix allows us to use the non-buffered reader"
@@ -412,6 +494,17 @@ class DMChainCanInterface(MotorChain):
         # Read live each control-loop iteration; must be set before _motor_on()/start_thread() since
         # some callers (e.g. _get_gripper_only_robot) start the thread inside this constructor.
         self.enable_auto_recovery = enable_auto_recovery
+        n_motors = len(motor_list)
+        self.control_modes = [ControlMode.MIT] * n_motors if control_modes is None else list(control_modes)
+        assert len(self.control_modes) == n_motors, f"control_modes needs {n_motors} entries, got {self.control_modes}"
+        assert all(m in (ControlMode.MIT, ControlMode.POS_VEL) for m in self.control_modes), self.control_modes
+        self.pos_vel_speed = np.ones(n_motors) if pos_vel_speed is None else np.asarray(pos_vel_speed, dtype=float)
+        assert self.pos_vel_speed.shape == (n_motors,) and np.all(self.pos_vel_speed > 0), self.pos_vel_speed
+        self.motor_registers = [{} for _ in range(n_motors)] if motor_registers is None else list(motor_registers)
+        assert len(self.motor_registers) == n_motors
+        assert all(k in DM_REGISTERS and k != "CTRL_MODE" for r in self.motor_registers for k in r), self.motor_registers
+        # The mode each motor is in, as this chain left it: every one starts in MIT (_prepare_motor_modes).
+        self._active_modes = [ControlMode.MIT] * n_motors
         logger.info(f"Channel: {channel}, Bitrate: {bitrate}")
         if "can" in channel:
             self.motor_interface = DMSingleMotorCanInterface(
@@ -472,6 +565,7 @@ class DMChainCanInterface(MotorChain):
                     logger.info(f"Drained {drained} stale frames before motor bring-up")
 
             self.absolute_positions = None
+            self._prepare_motor_modes()
             self._motor_on()
         starting_command = []
         for motor_state in self.state:
@@ -533,6 +627,32 @@ class DMChainCanInterface(MotorChain):
 
     def _joint_position_sim_to_real_idx(self, joint_position_sim: float, idx: int) -> float:
         return joint_position_sim * self.motor_direction[idx] + self.motor_offset[idx]
+
+    def _prepare_motor_modes(self) -> None:
+        """Before enabling: put every motor back in MIT (a crashed POS_VEL session leaves one deaf to
+        MIT frames, holding its last target, until power-off), write the requested registers and log
+        the POS_VEL gains the motors hold. A motor that only ever runs MIT is only read, and one that
+        does not answer the read (older firmware) is left as it was, as before this check existed."""
+        for idx, (motor_id, _) in enumerate(self.motor_list):
+            mit_only = self.control_modes[idx] == ControlMode.MIT and not self.motor_registers[idx]
+            try:
+                mode = int(self.motor_interface.read_register(motor_id, "CTRL_MODE"))
+            except RuntimeError:
+                if not mit_only:
+                    raise
+                logger.warning(f"motor {motor_id} did not answer a CTRL_MODE read; assuming MIT")
+                continue
+            if mode != ControlMode.register_value(ControlMode.MIT):
+                logger.warning(f"motor {motor_id} was left in CTRL_MODE {mode}: disabling it and switching to MIT")
+                self.motor_interface.motor_off(motor_id)
+                self.motor_interface.set_motor_control_mode(motor_id, ControlMode.MIT)
+            for name, value in self.motor_registers[idx].items():
+                held = self.motor_interface.write_register(motor_id, name, value)
+                logger.info(f"motor {motor_id}: {name} = {held} (asked {value})")
+            if self.control_modes[idx] == ControlMode.POS_VEL:
+                regs = {n: self.motor_interface.read_register(motor_id, n) for n in DM_REGISTERS if n != "CTRL_MODE"}
+                logger.info(f"motor {motor_id} POS_VEL, speed limit {self.pos_vel_speed[idx]} rad/s, registers {regs}")
+        self.motor_interface._drain_bus(timeout_s=0.02)
 
     def _motor_on(self) -> None:
         motor_feedback = []
@@ -729,7 +849,16 @@ class DMChainCanInterface(MotorChain):
             vel = commands[idx].vel * self.motor_direction[idx]
             kp = commands[idx].kp
             kd = commands[idx].kd
+            # POS_VEL only while the command holds a position: a kp-0 command (gravity-comp idle,
+            # zero torque) is a torque command, which only MIT can carry.
+            mode = self.control_modes[idx] if kp > 0 else ControlMode.MIT
             try:
+                if mode != self._active_modes[idx]:
+                    self.motor_interface.set_motor_control_mode(motor_id, mode)
+                    self._active_modes[idx] = mode
+                    logger.info(f"motor {motor_id} switched to {mode}")
+                if mode == ControlMode.POS_VEL:
+                    vel = float(self.pos_vel_speed[idx])
                 fd_back = self.motor_interface.set_control(
                     motor_id=motor_id,
                     motor_type=motor_type,
@@ -738,6 +867,7 @@ class DMChainCanInterface(MotorChain):
                     kp=kp,
                     kd=kd,
                     torque=torque,
+                    control_mode=mode,
                 )
             except Exception as e:
                 logger.error(f"{idx}th motor at DMChainCanInterface {self} failed with info {motor_info}")

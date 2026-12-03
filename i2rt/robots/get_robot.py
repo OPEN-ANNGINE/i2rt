@@ -1,12 +1,13 @@
 import logging
 import xml.etree.ElementTree as ET
 from functools import partial
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
 from i2rt.motor_drivers.dm_driver import (
     CanInterface,
+    ControlMode,
     DMChainCanInterface,
     EncoderChain,
     PassiveEncoderReader,
@@ -150,6 +151,9 @@ def get_yam_robot(  # noqa: PLR0917 -- public compatibility surface for arm/grip
     use_coulomb_friction: bool = False,
     gripper_test_torque: Optional[float] = None,
     control_freq: Optional[float] = None,  # I8: pace the CAN control thread (Hz); None = i2rt's default
+    arm_control_modes: Optional[List[str]] = None,
+    pos_vel_speed: Optional[np.ndarray] = None,
+    arm_motor_registers: Optional[List[Dict[str, float]]] = None,
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -179,6 +183,13 @@ def get_yam_robot(  # noqa: PLR0917 -- public compatibility surface for arm/grip
             in sim mode (SimRobot has no friction feedforward).
         gripper_test_torque: Torque (Nm) used by the gripper limit auto-calibration sweep. None keeps
             MotorChainRobot's default.
+        arm_control_modes: Per arm joint, ``ControlMode.MIT`` or ``ControlMode.POS_VEL``: the motor
+            mode a command with kp > 0 runs in. POS_VEL hands the joint to the motor's own
+            position/speed loops (its registers' gains, no torque feed-forward, kp/kd unused); a
+            kp-0 command switches it back to MIT. None (default) = all MIT. The gripper stays MIT.
+        pos_vel_speed: Per arm joint, the POS_VEL speed limit (rad/s). None = 1.0.
+        arm_motor_registers: Per arm joint, ``{register: value}`` (``dm_driver.DM_REGISTERS``) written
+            to the motor's RAM at bring-up, e.g. the POS_VEL loop gains. Lost at power-off.
     """
     # --- Gripper-only path (no arm) -------------------------------------------
     if arm_type == ArmType.NO_ARM:
@@ -264,11 +275,27 @@ def get_yam_robot(  # noqa: PLR0917 -- public compatibility surface for arm/grip
     # --- Real hardware path ---------------------------------------------------
 
     # Single pass: create chain, read positions, fix wrap-around offsets in-place, then start thread.
+    n_extra = len(motor_list) - n_arm_joints
+    control_modes = None
+    if arm_control_modes is not None:
+        assert len(arm_control_modes) == n_arm_joints, f"arm_control_modes needs {n_arm_joints} entries"
+        control_modes = list(arm_control_modes) + [ControlMode.MIT] * n_extra
+    speeds = None
+    if pos_vel_speed is not None:
+        assert len(pos_vel_speed) == n_arm_joints, f"pos_vel_speed needs {n_arm_joints} entries"
+        speeds = list(np.asarray(pos_vel_speed, dtype=float)) + [1.0] * n_extra
+    registers = None
+    if arm_motor_registers is not None:
+        assert len(arm_motor_registers) == n_arm_joints, f"arm_motor_registers needs {n_arm_joints} entries"
+        registers = [dict(r) for r in arm_motor_registers] + [{} for _ in range(n_extra)]
     motor_chain = DMChainCanInterface(
         motor_list,
         motor_offsets,
         directions,
         channel,
+        control_modes=control_modes,
+        pos_vel_speed=speeds,
+        motor_registers=registers,
         motor_chain_name="yam_real",
         receive_mode=ReceiveMode.p16,
         start_thread=False,
